@@ -240,4 +240,87 @@ mod tests {
         assert_eq!(replace("abcd", "a", "X"), "Xbcd");
         assert_eq!(replace("aaa", "aa", "b"), "ba");
     }
+
+    #[test]
+    fn replace_boundaries() {
+        assert_eq!(replace("", "a", "b"), "");
+        // A pattern longer than the input matches nothing.
+        assert_eq!(replace("abc", "abcd", "X"), "abc");
+        // Matches do not overlap.
+        assert_eq!(replace("aaaa", "aa", "b"), "bb");
+        // An empty substitute deletes the match.
+        assert_eq!(replace("abc", "b", ""), "ac");
+        assert_eq!(replace("abc", "b", "bb"), "abbc");
+        assert_eq!(replace("a b a", "a", "x"), "x b x");
+    }
+
+    #[test]
+    fn trim_handles_empty_and_whitespace_only_strings() {
+        assert_eq!(trim(""), "");
+        assert_eq!(trim(" "), " ");
+        assert_eq!(trim("   "), "   ");
+        // Like the C++ `trim`, only ASCII spaces are removed: the tab and the
+        // spaces around it stay, but the leading/trailing spaces do not.
+        assert_eq!(trim(" \t "), "\t");
+        assert_eq!(trim("  a\tb  "), "a\tb");
+        assert_eq!(trim("a"), "a");
+        assert_eq!(trim(" a"), "a");
+        assert_eq!(trim("a "), "a");
+        assert_eq!(trim(" a b "), "a b");
+    }
+
+    #[test]
+    fn command_line_with_only_an_executable() {
+        let command = parse_command_line(&["game.exe".to_string()]).unwrap();
+        assert_eq!(command.executable_name, "game.exe");
+        assert!(command.syringe_arguments.is_empty());
+        assert_eq!(command.game_arguments, "");
+    }
+
+    #[test]
+    fn command_line_accepts_game_arguments_before_the_executable() {
+        let command =
+            parse_command_line(&["--args=-speedcontrol".to_string(), "game.exe".to_string()])
+                .unwrap();
+        assert_eq!(command.executable_name, "game.exe");
+        assert_eq!(command.game_arguments, "-speedcontrol");
+        assert!(command.syringe_arguments.is_empty());
+    }
+
+    #[test]
+    fn command_line_keeps_flags_and_empty_arguments_after_the_executable() {
+        let command = parse_command_line(&[
+            "game.exe".to_string(),
+            "--detach".to_string(),
+            String::new(),
+            "extra".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            command.syringe_arguments,
+            vec!["--detach".to_string(), String::new(), "extra".to_string()]
+        );
+    }
+
+    #[test]
+    fn command_line_accepts_an_empty_game_argument_value() {
+        let command = parse_command_line(&["--args=".to_string(), "game.exe".to_string()]).unwrap();
+        assert_eq!(command.executable_name, "game.exe");
+        assert_eq!(command.game_arguments, "");
+    }
+
+    #[test]
+    fn command_line_treats_a_leading_dash_argument_as_a_flag() {
+        let command = parse_command_line(&["-x".to_string(), "game.exe".to_string()]).unwrap();
+        assert_eq!(command.executable_name, "game.exe");
+        assert_eq!(command.syringe_arguments, vec!["-x"]);
+    }
+
+    #[test]
+    fn command_line_rejects_an_empty_executable_name() {
+        assert!(parse_command_line(&[String::new()]).is_err());
+        // An empty first argument is still the executable slot, so the later
+        // "game.exe" becomes a loader argument and the executable stays empty.
+        assert!(parse_command_line(&[String::new(), "game.exe".to_string()]).is_err());
+    }
 }

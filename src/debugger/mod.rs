@@ -4,24 +4,36 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, c_void};
 use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use crate::handle::{ThreadHandle, VirtualMemoryHandle};
+
+/// Phase instrumentation enabled through `SYRINGE_TIMING=1`.
+///
+/// The lookup is cached, so the switch costs a relaxed load per call instead
+/// of an environment scan on every phase boundary.
+#[inline]
+fn timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SYRINGE_TIMING").is_some())
+}
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DBG_EXCEPTION_NOT_HANDLED, ERROR_ARITHMETIC_OVERFLOW, ERROR_ERRORS_ENCOUNTERED,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY, ERROR_PROC_NOT_FOUND, EXCEPTION_BREAKPOINT,
-    EXCEPTION_SINGLE_STEP, GetLastError, HANDLE,
+    CloseHandle, DBG_EXCEPTION_NOT_HANDLED, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_EXE_FORMAT,
+    ERROR_ERRORS_ENCOUNTERED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_PROC_NOT_FOUND, EXCEPTION_BREAKPOINT, EXCEPTION_SINGLE_STEP, GetLastError, HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_X86, CONTEXT_FULL_X86, CREATE_PROCESS_DEBUG_EVENT,
     CREATE_THREAD_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcessStop,
     EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, EXIT_THREAD_DEBUG_EVENT,
     FlushInstructionCache, GetThreadContext, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_NT_HEADERS32,
-    IMAGE_NT_OPTIONAL_HDR32_MAGIC, LOAD_DLL_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT, RIP_EVENT,
-    ReadProcessMemory, SetThreadContext, WaitForDebugEvent, WriteProcessMemory,
+    IMAGE_NT_OPTIONAL_HDR32_MAGIC, LOAD_DLL_DEBUG_EVENT, RIP_EVENT, ReadProcessMemory,
+    SetThreadContext, WaitForDebugEvent, WriteProcessMemory,
 };
 use windows_sys::Win32::System::Environment::SetEnvironmentVariableA;
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, VirtualQueryEx,
+    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtectEx,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::SystemServices::{
     IMAGE_DOS_HEADER, IMAGE_DOS_SIGNATURE, IMAGE_EXPORT_DIRECTORY, IMAGE_NT_SIGNATURE,
@@ -41,9 +53,30 @@ use crate::find_file::FindFile;
 use crate::log_line;
 use crate::portable_executable::PortableExecutable;
 use crate::support::{LastError, throw_lasterror, throw_lasterror_or};
-use crate::syringe_api::FEATURE_FLAGS;
 
 mod discovery;
+#[cfg(test)]
+mod tests;
+
+/// Optional exports probed in every hook DLL. The flag names match the
+/// `SyringeFeatures` namespace of the C++ header; the loader writes `true`
+/// into each one it finds.
+const FEATURE_FLAGS: [&str; 3] = [
+    "ESPModification",
+    "ZFPreservation",
+    "ReladdrInstructionFixup",
+];
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtWriteVirtualMemory(
+        process: HANDLE,
+        base_address: *mut c_void,
+        buffer: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+}
 
 const MAX_NAME_LENGTH: usize = 0x100;
 const INT3: u8 = 0xCC;
@@ -93,6 +126,15 @@ impl Default for Hook {
 }
 
 impl Hook {
+    fn lib_bytes(&self) -> &[u8] {
+        let end = self
+            .lib
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(self.lib.len());
+        &self.lib[..end]
+    }
+
     fn lib_name(&self) -> String {
         c_array_to_str(&self.lib)
     }
@@ -184,7 +226,10 @@ impl Default for ExchangeData {
 }
 
 struct HookBuffer {
-    hooks: BTreeMap<usize, Vec<Hook>>,
+    // Appended in parse order; `find_dlls` sorts stably by address before merging,
+    // which reproduces the ordering of the original ordered map without allocating
+    // one `Vec` per hook address.
+    hooks: Vec<(usize, Hook)>,
     checksum: Crc32,
     count: usize,
 }
@@ -192,7 +237,7 @@ struct HookBuffer {
 impl HookBuffer {
     fn new() -> Self {
         Self {
-            hooks: BTreeMap::new(),
+            hooks: Vec::new(),
             checksum: Crc32::new(),
             count: 0,
         }
@@ -200,7 +245,7 @@ impl HookBuffer {
 
     fn add(&mut self, eip: *mut c_void, hook: Hook) {
         let overridden = hook.num_overridden as u32;
-        self.hooks.entry(eip as usize).or_default().push(hook);
+        self.hooks.push((eip as usize, hook));
 
         let eip_bits = eip as usize as u32;
         self.checksum.compute(&eip_bits.to_le_bytes());
@@ -208,14 +253,14 @@ impl HookBuffer {
         self.count += 1;
     }
 
-    fn add_named(&mut self, eip: *mut c_void, filename: &str, proc: &str, num_overridden: usize) {
+    fn add_named(&mut self, eip: *mut c_void, filename: &[u8], proc: &[u8], num_overridden: usize) {
         let mut hook = Hook {
             num_overridden,
             ..Default::default()
         };
 
-        copy_name(&mut hook.lib, filename);
-        copy_name(&mut hook.proc, proc);
+        copy_name_bytes(&mut hook.lib, filename);
+        copy_name_bytes(&mut hook.proc, proc);
         self.add(eip, hook);
     }
 }
@@ -358,7 +403,124 @@ impl SyringeDebugger {
 
     pub fn patch_code(&self, address: *mut c_void, buffer: *const c_void, size: u32) -> bool {
         self.patch_mem(address, buffer, size)
-            && unsafe { FlushInstructionCache(self.working_handle, address, size as usize) != 0 }
+            && self.flush_instruction_cache(address, size as usize)
+    }
+
+    pub fn flush_instruction_cache(&self, address: *const c_void, size: usize) -> bool {
+        unsafe { FlushInstructionCache(self.working_handle, address, size) != 0 }
+    }
+
+    /// Writes every patch after making the touched pages writable once per memory region.
+    ///
+    /// `WriteProcessMemory` re-protects the target range on every call, which costs a protection
+    /// change per patch on Windows and several syscalls per patch under Wine. Writing through
+    /// `NtWriteVirtualMemory` after a single `VirtualProtectEx` per region keeps the same
+    /// guarantees (all patches are applied, the instruction cache is flushed by the caller) while
+    /// turning ~300 protection changes into a handful. Returns `false` when the regions cannot be
+    /// enumerated or protected, so the caller can fall back to the portable per-patch path.
+    fn write_patches_batched(&self, patches: &[Patch]) -> bool {
+        let Some(start) = patches.iter().map(|patch| patch.address).min() else {
+            return true;
+        };
+        let end = patches
+            .iter()
+            .map(|patch| patch.address + patch.bytes.len())
+            .max()
+            .unwrap_or(start);
+
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        let mut address = start;
+        while address < end {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe {
+                VirtualQueryEx(
+                    self.working_handle,
+                    address as *const c_void,
+                    &mut info,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if queried == 0 {
+                return false;
+            }
+            let region_end = info.BaseAddress as usize + info.RegionSize;
+            if region_end <= address {
+                return false;
+            }
+            regions.push((address, (region_end - address).min(end - address)));
+            address = region_end;
+        }
+
+        let mut old_protections: Vec<u32> = Vec::with_capacity(regions.len());
+        for &(region_start, region_size) in &regions {
+            let mut old = 0u32;
+            let protected = unsafe {
+                VirtualProtectEx(
+                    self.working_handle,
+                    region_start as *const c_void,
+                    region_size,
+                    PAGE_EXECUTE_READWRITE,
+                    &mut old,
+                )
+            };
+            if protected == 0 {
+                let mut restore = 0u32;
+                for (&(restore_start, restore_size), &restore_old) in
+                    regions.iter().zip(&old_protections)
+                {
+                    unsafe {
+                        VirtualProtectEx(
+                            self.working_handle,
+                            restore_start as *const c_void,
+                            restore_size,
+                            restore_old,
+                            &mut restore,
+                        );
+                    }
+                }
+                return false;
+            }
+            old_protections.push(old);
+        }
+
+        let mut ok = true;
+        for patch in patches {
+            let mut offset = 0usize;
+            for &region_end in &patch.region_ends {
+                let mut written = 0usize;
+                let status = unsafe {
+                    NtWriteVirtualMemory(
+                        self.working_handle,
+                        (patch.address + offset) as *mut c_void,
+                        patch.bytes[offset..].as_ptr() as *const c_void,
+                        region_end - offset,
+                        &mut written,
+                    )
+                };
+                if status < 0 {
+                    ok = false;
+                    break;
+                }
+                offset = region_end;
+            }
+            if !ok {
+                break;
+            }
+        }
+
+        let mut restore = 0u32;
+        for (&(region_start, region_size), &old) in regions.iter().zip(&old_protections) {
+            unsafe {
+                VirtualProtectEx(
+                    self.working_handle,
+                    region_start as *const c_void,
+                    region_size,
+                    old,
+                    &mut restore,
+                );
+            }
+        }
+        ok
     }
 
     pub fn read_mem(&self, address: *const c_void, buffer: *mut c_void, size: u32) -> bool {
@@ -373,43 +535,6 @@ impl SyringeDebugger {
             ) != 0
         };
         ok && read == size as usize
-    }
-
-    /// Forwards a debuggee `OutputDebugString` message to the injector log.
-    fn log_debug_string(
-        &self,
-        info: windows_sys::Win32::System::Diagnostics::Debug::OUTPUT_DEBUG_STRING_INFO,
-    ) {
-        let length = info.nDebugStringLength as usize;
-        if length == 0 || info.lpDebugStringData.is_null() {
-            return;
-        }
-
-        let mut bytes = vec![0u8; length];
-        if !self.read_mem(
-            info.lpDebugStringData as *const c_void,
-            bytes.as_mut_ptr() as *mut c_void,
-            length as u32,
-        ) {
-            log_line!(
-                "log_debug_string",
-                "Could not read debug string at {:p}.",
-                info.lpDebugStringData
-            );
-            return;
-        }
-
-        let text = if info.fUnicode != 0 {
-            let words: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .collect();
-            String::from_utf16_lossy(&words)
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-
-        log_line!("log_debug_string", "{}", text.trim_end_matches('\0'));
     }
 
     pub fn alloc_mem(
@@ -525,6 +650,7 @@ impl SyringeDebugger {
             "Retrieving info from the executable file..."
         );
 
+        let t_start = Instant::now();
         let pe = match PortableExecutable::new(&self.exe) {
             Ok(pe) => pe,
             Err(error) => {
@@ -532,6 +658,14 @@ impl SyringeDebugger {
                 return Err(error);
             }
         };
+        if timing_enabled() {
+            eprintln!(
+                "[TIMING] retrieve_info open+parse {:?} (size {})",
+                t_start.elapsed(),
+                pe.data().len()
+            );
+        }
+        let t_imports = Instant::now();
 
         let image_base = pe.image_base();
         self.dw_time_stamp = pe.pe_header().FileHeader.TimeDateStamp;
@@ -542,7 +676,13 @@ impl SyringeDebugger {
         self.p_im_load_library = ptr::null_mut();
         self.p_im_get_proc_address = ptr::null_mut();
 
-        for import in pe.imports() {
+        // The import table is parsed lazily, only here.
+        let Some(imports) = pe.imports() else {
+            log_line!("retrieve_info", "Failed to open the executable!");
+            return Err(throw_lasterror_or(ERROR_BAD_EXE_FORMAT, self.exe.clone()));
+        };
+
+        for import in imports {
             if !import.name.eq_ignore_ascii_case("KERNEL32.DLL") {
                 continue;
             }
@@ -557,6 +697,12 @@ impl SyringeDebugger {
                 }
             }
         }
+        if timing_enabled() {
+            eprintln!(
+                "[TIMING] retrieve_info import_scan {:?}",
+                t_imports.elapsed()
+            );
+        }
 
         if self.p_im_load_library.is_null() || self.p_im_get_proc_address.is_null() {
             log_line!(
@@ -569,28 +715,24 @@ impl SyringeDebugger {
             ));
         }
 
-        if let Ok(mut file) = std::fs::File::open(&self.exe) {
-            use std::io::{Read, Seek, SeekFrom};
+        // The parser already read the whole file, so hash those bytes instead of
+        // reading the executable a second time.
+        let data = pe.data();
+        self.dw_exe_size = data.len() as u32;
 
-            if let Ok(metadata) = file.metadata() {
-                self.dw_exe_size = metadata.len() as u32;
-            }
+        let t_crc = Instant::now();
+        let mut crc = Crc32::new();
+        for chunk in data.chunks(0x10000) {
+            crc.compute(chunk);
+        }
 
-            if file.seek(SeekFrom::Start(0)).is_ok() {
-                let mut crc = Crc32::new();
-                let mut buffer = [0u8; 0x1000];
-
-                loop {
-                    match file.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            crc.compute(&buffer[..count]);
-                        }
-                    }
-                }
-
-                self.dw_exe_crc = crc.value();
-            }
+        self.dw_exe_crc = crc.value();
+        if timing_enabled() {
+            eprintln!(
+                "[TIMING] retrieve_info crc {:?} total {:?}",
+                t_crc.elapsed(),
+                t_start.elapsed()
+            );
         }
 
         log_line!(
@@ -859,8 +1001,12 @@ fn c_array_to_str(array: &[u8]) -> String {
 }
 
 fn copy_name(destination: &mut [u8; MAX_NAME_LENGTH], source: &str) {
+    copy_name_bytes(destination, source.as_bytes());
+}
+
+fn copy_name_bytes(destination: &mut [u8; MAX_NAME_LENGTH], source: &[u8]) {
     let count = source.len().min(MAX_NAME_LENGTH - 1);
-    destination[..count].copy_from_slice(&source.as_bytes()[..count]);
+    destination[..count].copy_from_slice(&source[..count]);
     destination[count] = 0;
 }
 
@@ -1179,21 +1325,27 @@ impl SyringeDebugger {
     // ------------------------------------------------------------- hooks
 
     fn create_hooks(&mut self) -> Result<(), LastError> {
-        struct Site {
+        struct Site<'a> {
             address: usize,
-            hooks: Vec<Hook>,
+            hooks: &'a [Hook],
             overridden: usize,
             patch_end: usize,
             offset: usize,
             capacity: usize,
         }
 
+        // Take the map out of `self` so the sites can borrow the hook lists instead of
+        // cloning every `Hook` (520 bytes each). It is put back before returning, so a
+        // mid-way error leaves it empty but that error always aborts the run.
+        let breakpoints = std::mem::take(&mut self.breakpoints);
         let mut sites: Vec<Site> = Vec::new();
         let mut total = 0usize;
         let caller_limit = u32::MAX as usize;
         let entry_point = self.pc_entry_point as usize;
+        let timing = timing_enabled();
+        let t_sites = Instant::now();
 
-        for (&address, info) in &self.breakpoints {
+        for (&address, info) in &breakpoints {
             if address == 0 || address == entry_point {
                 continue;
             }
@@ -1242,7 +1394,7 @@ impl SyringeDebugger {
 
             sites.push(Site {
                 address,
-                hooks: info.hooks.clone(),
+                hooks: &info.hooks,
                 overridden,
                 patch_end,
                 offset: total,
@@ -1250,8 +1402,10 @@ impl SyringeDebugger {
             });
             total += capacity;
         }
+        let d_sites = t_sites.elapsed();
 
         if !sites.is_empty() {
+            let t_alloc = Instant::now();
             self.p_caller_code = self.alloc_mem(ptr::null_mut(), total)?;
             let base = self.p_caller_code.get();
             let mut callers = Vec::new();
@@ -1262,9 +1416,15 @@ impl SyringeDebugger {
                 ));
             }
             callers.resize(total, INT3);
+            let d_alloc = t_alloc.elapsed();
 
             let mut patches: Vec<Patch> = Vec::new();
 
+            let t_regions = Instant::now();
+            let mut d_read = Duration::ZERO;
+            let mut d_codegen = Duration::ZERO;
+            let mut d_rebuild = Duration::ZERO;
+            let mut d_libs = Duration::ZERO;
             let mut first = 0usize;
             while first < sites.len() {
                 let mut region: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
@@ -1308,6 +1468,7 @@ impl SyringeDebugger {
                     let end = run_end.min(region_end);
                     let size = (end - (run_start + offset)) as u32;
 
+                    let t_read = Instant::now();
                     if !self.read_mem(
                         (run_start + offset) as usize as *const c_void,
                         memory[offset..].as_mut_ptr() as *mut c_void,
@@ -1320,6 +1481,7 @@ impl SyringeDebugger {
                             &self.exe,
                         ));
                     }
+                    d_read += t_read.elapsed();
 
                     offset += size as usize;
                     region_ends.push(offset);
@@ -1348,11 +1510,12 @@ impl SyringeDebugger {
                 }
 
                 for site in &sites[first..last] {
+                    let t_codegen = Instant::now();
                     let mut p_code = site.offset;
                     let caller_end = site.offset + site.capacity;
                     let remote = |local: usize| base as usize + local;
 
-                    for hook in &site.hooks {
+                    for hook in site.hooks {
                         if hook.proc_address.is_null() {
                             continue;
                         }
@@ -1373,12 +1536,13 @@ impl SyringeDebugger {
                     }
 
                     if site.overridden != 0 {
-                        let mut rebuild_libraries = BTreeSet::new();
-                        for hook in &site.hooks {
+                        let t_libs = Instant::now();
+                        let mut rebuild_libraries: BTreeSet<&[u8]> = BTreeSet::new();
+                        for hook in site.hooks {
                             if !hook.proc_address.is_null()
                                 && hook.num_overridden == site.overridden
                             {
-                                rebuild_libraries.insert(hook.lib_name());
+                                rebuild_libraries.insert(hook.lib_bytes());
                             }
                         }
 
@@ -1388,10 +1552,12 @@ impl SyringeDebugger {
                                 rebuild_library_names.push_str(", ");
                             }
                             rebuild_library_names.push('"');
-                            rebuild_library_names.push_str(&library);
+                            rebuild_library_names.push_str(&String::from_utf8_lossy(library));
                             rebuild_library_names.push('"');
                         }
+                        d_libs += t_libs.elapsed();
 
+                        let t_rebuild = Instant::now();
                         let rebuilt = Self::rebuild_instructions(
                             &memory[site.address - run_start
                                 ..site.address - run_start + site.overridden],
@@ -1399,6 +1565,7 @@ impl SyringeDebugger {
                             remote(p_code) as u32,
                             &rebuild_library_names,
                         );
+                        d_rebuild += t_rebuild.elapsed();
 
                         let remaining = caller_end - p_code;
                         if remaining < JMP_BACK.len() || rebuilt.len() > remaining - JMP_BACK.len()
@@ -1437,6 +1604,7 @@ impl SyringeDebugger {
                     original[..site.overridden.max(JMP.len())].fill(NOP);
                     original[..JMP.len()].copy_from_slice(&JMP);
                     apply_patch(original.as_mut_ptr().wrapping_add(0x01), relative);
+                    d_codegen += t_codegen.elapsed();
                 }
 
                 patches.push(Patch {
@@ -1447,7 +1615,9 @@ impl SyringeDebugger {
 
                 first = last;
             }
+            let d_regions = t_regions.elapsed();
 
+            let t_write = Instant::now();
             if !self.patch_mem(
                 base as *mut c_void,
                 callers.as_ptr() as *const c_void,
@@ -1460,31 +1630,79 @@ impl SyringeDebugger {
                     &self.exe,
                 ));
             }
+            let d_write = t_write.elapsed();
 
+            let t_exec = Instant::now();
             self.make_executable(&self.p_caller_code, total)?;
+            let d_exec = t_exec.elapsed();
 
+            let t_patch = Instant::now();
+            let mut flush_start = usize::MAX;
+            let mut flush_end = 0usize;
             for patch in &patches {
-                let mut offset = 0usize;
-                for &end in &patch.region_ends {
-                    if !self.patch_code(
-                        (patch.address + offset) as usize as *mut c_void,
-                        patch.bytes[offset..].as_ptr() as *const c_void,
-                        (end - offset) as u32,
-                    ) {
-                        return Err(throw_memory_error(
-                            "PatchCode",
-                            (patch.address + offset) as usize as *mut c_void,
-                            end - offset,
-                            &self.exe,
-                        ));
+                flush_start = flush_start.min(patch.address);
+                flush_end = flush_end.max(patch.address + patch.bytes.len());
+            }
+            if !self.write_patches_batched(&patches) {
+                for patch in &patches {
+                    let mut offset = 0usize;
+                    for &end in &patch.region_ends {
+                        if !self.patch_mem(
+                            (patch.address + offset) as *mut c_void,
+                            patch.bytes[offset..].as_ptr() as *const c_void,
+                            (end - offset) as u32,
+                        ) {
+                            return Err(throw_memory_error(
+                                "PatchCode",
+                                (patch.address + offset) as *mut c_void,
+                                end - offset,
+                                &self.exe,
+                            ));
+                        }
+                        offset = end;
                     }
-                    offset = end;
                 }
+            }
+            // One flush for the whole set: the write order does not matter, only that the
+            // instruction cache is invalidated after the last write.
+            if flush_end > flush_start
+                && !self.flush_instruction_cache(
+                    flush_start as usize as *const c_void,
+                    flush_end - flush_start,
+                )
+            {
+                return Err(throw_memory_error(
+                    "FlushInstructionCache",
+                    flush_start as usize as *mut c_void,
+                    flush_end - flush_start,
+                    &self.exe,
+                ));
+            }
+            let d_patch = t_patch.elapsed();
+
+            if timing {
+                eprintln!(
+                    "[TIMING] create_hooks sites={} callers={} patches={} sites={:?} alloc={:?} regions={:?} (read={:?} codegen={:?} libs={:?} rebuild={:?}) write={:?} exec={:?} patches_write={:?}",
+                    sites.len(),
+                    total,
+                    patches.len(),
+                    d_sites,
+                    d_alloc,
+                    d_regions,
+                    d_read,
+                    d_codegen,
+                    d_libs,
+                    d_rebuild,
+                    d_write,
+                    d_exec,
+                    d_patch
+                );
             }
         }
 
         crate::log::Log::flush();
 
+        self.breakpoints = breakpoints;
         self.b_hooks_created = true;
         Ok(())
     }
@@ -1662,10 +1880,6 @@ impl SyringeDebugger {
                 LOAD_DLL_DEBUG_EVENT => {
                     let info = unsafe { dbg_event.u.LoadDll };
                     unsafe { CloseHandle(info.hFile) };
-                }
-                OUTPUT_DEBUG_STRING_EVENT => {
-                    let info = unsafe { dbg_event.u.DebugString };
-                    self.log_debug_string(info);
                 }
                 _ => {}
             }
@@ -2111,7 +2325,10 @@ impl SyringeDebugger {
 
     pub fn find_dlls(&mut self) {
         self.breakpoints.clear();
-        let mut loaded_dlls = BTreeSet::new();
+        let t_find = Instant::now();
+        let mut t_new_sum = std::time::Duration::ZERO;
+        let mut t_parse_sum = std::time::Duration::ZERO;
+        let mut t_merge_sum = std::time::Duration::ZERO;
 
         for dll in self.dlls.clone() {
             log_line!("find_dlls", "Searching for DLLs matching \"{}\"...", dll);
@@ -2130,18 +2347,33 @@ impl SyringeDebugger {
                 let filename = c_char_array_to_str(&file.data().cFileName);
                 file.advance();
 
+                let t_new = Instant::now();
                 let Ok(mut dll_file) = PortableExecutable::new(&filename) else {
                     continue;
                 };
+                let new_elapsed = t_new.elapsed();
+                t_new_sum += new_elapsed;
 
                 let mut buffer = HookBuffer::new();
 
+                let t_parse = Instant::now();
                 let mut can_load = if let Some(hooks) = dll_file.find_section(".syhks00") {
                     let hooks = *hooks;
                     self.parse_hooks_section(&mut dll_file, &hooks, &mut buffer)
                 } else {
                     Self::parse_inj_file_hooks(&filename, &mut buffer)
                 };
+                let parse_elapsed = t_parse.elapsed();
+                t_parse_sum += parse_elapsed;
+                if timing_enabled() {
+                    eprintln!(
+                        "[TIMING] find_dlls {} size={} open_parse={:?} section_hooks={:?}",
+                        filename,
+                        dll_file.data().len(),
+                        new_elapsed,
+                        parse_elapsed
+                    );
+                }
 
                 if can_load {
                     log_line!("find_dlls", "Recognized DLL: \"{}\"", filename);
@@ -2159,13 +2391,18 @@ impl SyringeDebugger {
                 }
 
                 if can_load {
-                    loaded_dlls.insert(filename.clone());
-                    for (eip, hooks) in buffer.hooks {
+                    let t_merge = Instant::now();
+                    let mut hooks = buffer.hooks;
+                    // Stable: hooks declared for the same address keep their parse order,
+                    // and addresses are visited in ascending order like the original map.
+                    hooks.sort_by_key(|(eip, _)| *eip);
+                    for (eip, hook) in hooks {
                         let info = self.breakpoints.entry(eip).or_default();
                         info.original_opcode = 0x00;
-                        info.hooks.extend(hooks);
+                        info.hooks.push(hook);
                     }
-                } else if !buffer.hooks.is_empty() {
+                    t_merge_sum += t_merge.elapsed();
+                } else if buffer.count != 0 {
                     log_line!("find_dlls", "DLL load was prevented: \"{}\"", filename);
                 }
             }
@@ -2188,37 +2425,34 @@ impl SyringeDebugger {
         self.v_feature_flags.clear();
         self.v_libraries.clear();
 
-        let mut unique_libs = BTreeSet::new();
+        // C++ Syringe creates the feature flag entries and the HookLibrary list
+        // in the order the hook libraries first appear while walking
+        // v_AllHooks (which is ordered by hook address), so keep that insertion
+        // order here instead of sorting.
+        let mut unique_libs: Vec<String> = Vec::new();
         for hook in &self.v_all_hooks {
             let hook = unsafe { &**hook };
+            let lib = &hook.lib;
+            let end = lib.iter().position(|&byte| byte == 0).unwrap_or(lib.len());
+            let name = &lib[..end];
 
-            if unique_libs.insert(hook.lib_name()) {
-                for flag_name in FEATURE_FLAGS {
-                    let mut entry = FeatureFlagEntry::default();
-                    copy_name(&mut entry.lib, &hook.lib_name());
-                    copy_name(&mut entry.symbol, flag_name);
-                    self.v_feature_flags.push(entry);
-                }
-
-                self.v_libraries.push(HookLibrary {
-                    name: hook.lib_name(),
-                    exports: HashMap::new(),
-                    module: ptr::null_mut(),
-                });
+            if !unique_libs.iter().any(|known| known.as_bytes() == name) {
+                unique_libs.push(String::from_utf8_lossy(name).into_owned());
             }
         }
-
-        // A recognized DLL with no hooks still needs a LoadLibrary call so its
-        // DllMain can run. C++ Syringe only loads hook hosts; this is a small
-        // superset that keeps no-hook diagnostic DLLs useful.
-        for name in loaded_dlls {
-            if !unique_libs.contains(&name) {
-                self.v_libraries.push(HookLibrary {
-                    name,
-                    exports: HashMap::new(),
-                    module: ptr::null_mut(),
-                });
+        for lib_name in &unique_libs {
+            for flag_name in FEATURE_FLAGS {
+                let mut entry = FeatureFlagEntry::default();
+                copy_name(&mut entry.lib, lib_name);
+                copy_name(&mut entry.symbol, flag_name);
+                self.v_feature_flags.push(entry);
             }
+
+            self.v_libraries.push(HookLibrary {
+                name: lib_name.clone(),
+                exports: HashMap::new(),
+                module: ptr::null_mut(),
+            });
         }
 
         log_line!(
@@ -2227,5 +2461,15 @@ impl SyringeDebugger {
             self.v_feature_flags.len()
         );
         log_line!();
+
+        if timing_enabled() {
+            eprintln!(
+                "[TIMING] find_dlls total {:?} | PE::new sum {:?} | hooks parse sum {:?} | merge {:?}",
+                t_find.elapsed(),
+                t_new_sum,
+                t_parse_sum,
+                t_merge_sum,
+            );
+        }
     }
 }

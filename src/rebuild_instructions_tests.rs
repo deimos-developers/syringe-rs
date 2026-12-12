@@ -337,7 +337,8 @@ fn parses_own_executable_imports() {
     )
     .expect("parse own executable");
 
-    assert!(!pe.imports().is_empty());
-    let total_thunks: usize = pe.imports().iter().map(|import| import.thunks.len()).sum();
+    let imports = pe.imports().expect("import table");
+    assert!(!imports.is_empty());
+    let total_thunks: usize = imports.iter().map(|import| import.thunks.len()).sum();
     assert!(total_thunks > 0 && total_thunks < 10_000);
 }

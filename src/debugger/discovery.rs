@@ -1,7 +1,7 @@
 //! Hook/host section parsing and handshake handling.
 
 use std::ffi::{CString, c_void};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::mem::size_of;
 use std::ptr;
 
@@ -18,10 +18,18 @@ use super::{HookBuffer, SyringeDebugger, parse_hex_prefix};
 impl SyringeDebugger {
     pub(super) fn parse_inj_file_hooks(lib: &str, hooks: &mut HookBuffer) -> bool {
         let inj = format!("{}.inj", lib);
-        let Ok(mut file) = std::fs::File::open(inj) else {
+        let Ok(file) = std::fs::File::open(inj) else {
             return false;
         };
+        // Buffered on purpose: the parser consumes the file one byte at a time.
+        Self::parse_inj_reader(BufReader::new(file), lib, hooks)
+    }
 
+    pub(super) fn parse_inj_reader<R: Read>(
+        mut file: R,
+        lib: &str,
+        hooks: &mut HookBuffer,
+    ) -> bool {
         const SIZE: usize = 0x100;
         let mut line = [0u8; SIZE];
 
@@ -82,8 +90,8 @@ impl SyringeDebugger {
             let overridden = parse_hex_prefix(overridden_text).unwrap_or(0);
             hooks.add_named(
                 eip as usize as *mut c_void,
-                lib,
-                function,
+                lib.as_bytes(),
+                function.as_bytes(),
                 overridden as usize,
             );
         }
@@ -112,8 +120,9 @@ impl SyringeDebugger {
             let host_decl: HostDecl =
                 unsafe { ptr::read_unaligned(bytes.as_ptr() as *const HostDecl) };
 
-            if host_decl.host_name_ptr != 0 {
-                let raw_name_ptr = dll.virtual_to_raw(host_decl.host_name_ptr.wrapping_sub(base));
+            if !host_decl.host_name.is_null() {
+                let name_ptr = host_decl.host_name as usize as u32;
+                let raw_name_ptr = dll.virtual_to_raw(name_ptr.wrapping_sub(base));
 
                 if let Some(mut host_name) = dll.read_c_string(raw_name_ptr) {
                     host_name.push_str(".exe");
@@ -162,14 +171,18 @@ impl SyringeDebugger {
             let hook_decl: HookDecl =
                 unsafe { ptr::read_unaligned(bytes.as_ptr() as *const HookDecl) };
 
-            if hook_decl.hook_name_ptr != 0 {
-                let raw_name_ptr = dll.virtual_to_raw(hook_decl.hook_name_ptr.wrapping_sub(base));
+            if !hook_decl.hook_name.is_null() {
+                let name_ptr = hook_decl.hook_name as usize as u32;
+                let raw_name_ptr = dll.virtual_to_raw(name_ptr.wrapping_sub(base));
 
-                if let Some(hook_name) = dll.read_c_string(raw_name_ptr) {
+                // The original skips a declaration whose name cannot be read
+                // (a corrupt or hostile name pointer), rather than adding a
+                // hook with an empty name.
+                if let Some(hook_name) = dll.read_c_string_bytes(raw_name_ptr) {
                     buffer.add_named(
                         hook_decl.hook_addr as usize as *mut c_void,
-                        &filename,
-                        &hook_name,
+                        filename.as_bytes(),
+                        hook_name,
                         hook_decl.hook_size as usize,
                     );
                 }

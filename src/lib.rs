@@ -27,3 +27,5 @@ mod portable_executable;
 
 #[cfg(all(test, windows))]
 mod rebuild_instructions_tests;
+#[cfg(all(test, windows))]
+mod test_pe;

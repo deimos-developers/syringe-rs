@@ -1,6 +1,6 @@
 [package]
 name = "syringe-rs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A 32-bit Windows DLL injector and runtime hook loader, ported from SyringeEx"
@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/deimos-developers/syringe-rs"
 homepage = "https://github.com/deimos-developers/syringe-rs"
 authors = ["deimos-developers"]
-include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "examples/**", "benchmark/**", "tests/**", "Cargo.toml", "README.md", "LICENSE.md"]
 keywords = ["dll-injection", "debugger", "hooking", "windows", "game-modding"]
 categories = ["development-tools::debugging", "os::windows-apis"]
 
@@ -21,7 +21,23 @@ path = "src/main.rs"
 name = "syringe_rs"
 path = "src/lib.rs"
 
+[[bench]]
+name = "command_line"
+path = "benchmark/command_line.rs"
+harness = false
+
+[[bench]]
+name = "crc32"
+path = "benchmark/crc32.rs"
+harness = false
+
+[[bench]]
+name = "hook_list"
+path = "benchmark/hook_list.rs"
+harness = false
+
 [dependencies]
+crc32fast = "1.5.4"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
